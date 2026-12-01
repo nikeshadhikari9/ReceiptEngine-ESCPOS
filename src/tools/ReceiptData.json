@@ -1,0 +1,25 @@
+{
+    "receiptid": "158873",
+    "header": {
+        "title": "RECEIPT ENGINE",
+        "subtitle": "Print it easy",
+        "pan": "68923547",
+        "date": "DATE: 2023/11/31",
+        "miti": "MITI : 2083/08/14"
+    },
+    "body": {
+        "row1col1": "Chicken Momo",
+        "row1col2": "Rs. 200",
+        "row2col1": "Red Sauce Pasta",
+        "row2col2": "Rs. 300",
+        "row3col1": "French Fries",
+        "row3col2": "Rs. 180"
+    },
+    "footer": {
+        "row1col1": "Total",
+        "row1col2": "Rs. 580",
+        "row2": "Visit us again!",
+        "row3": "Rate us via scanning QR below"
+    },
+    "qr": "nikeshadhikari9.com.np"
+}

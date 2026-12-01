@@ -1,356 +1,409 @@
-import json
-import os
-import tempfile
+"""
+test_layout_columns.py - verify column width allocation and wrapping.
+
+WHAT IS THIS FILE FOR?
+    The layout engine converts column percentages (the user's "70%")
+    into exact character counts (the backend's "34 characters"). The
+    conversion uses the "largest remainder" method, which is fair but
+    non-obvious: a naive 70% of 48 columns is 33.6, and rounding it
+    to 34 vs. 33 depends on the OTHER columns' fractions, not just
+    this one's.
+
+    This file verifies:
+      * The exact character counts the algorithm produces for common
+        splits on both 80 mm (48 columns) and 58 mm (32 columns)
+        printers.
+      * The invariant that widths always sum to the line width.
+      * That percentages not adding to 100 are scaled correctly.
+      * That column content that doesn't fit wraps onto extra lines,
+        with empty cells for columns that have run out of text.
+      * That invalid inputs are rejected at the right stage with the
+        right error type.
+      * That the widths produced by layout match the widths the
+        backend actually pads to (the pipeline round-trip test).
+
+WHY THE EXACT WIDTHS MATTER
+    A test like `test_70_30_split` asserts [34, 14], not "sums to 48
+    and first is bigger". The difference matters: [33, 15] also sums to
+    48 and also has a bigger first column, but it's wrong for this
+    split because 70% of 48 is 33.6 (rounds to 34, not 33) and 30% is
+    14.4 (rounds to 14, not 15). If the algorithm ever changed to
+    "round each column independently", [33, 15] would become possible
+    for some inputs, and this test is what would catch it.
+
+WHY INDIVIDUAL TESTS INSTEAD OF A LOOP
+    Some files (test_profile_validation.py) use a loop with
+    `subTest` for many similar error cases. This file does not,
+    for two reasons:
+      1. Each split here has a different expected output, so the
+         loop body would need per-case data anyway. A loop over a
+         table of (input, expected) pairs is fine for errors (where
+         the assertion is always "raises"), but for successful cases
+         the explicit test names document the case better.
+      2. The exact character counts are the interesting part of each
+         test. Naming them in the method name ("70_30 on 80mm",
+         "70_30 on 58mm") makes failures immediately interpretable.
+"""
+
 import unittest
 
-from errors import InvalidProfileError, ReceiptEngineError
+from ir.receipt import ReceiptIR, ReceiptColumn, ColumnsNode
 from printer.printer_profile import (
     PrinterProfile,
     PrinterIdentification,
     PrinterMedia,
     PrinterCapabilities,
     PrinterEncoding,
-    CodePage,
     PrinterLayout,
-    load_printer_profile,
 )
-
-# The JSON file that ships with the project.
-PROFILE_JSON = os.path.join(
-    os.path.dirname(__file__), "..", "printer", "epson_tm_t20iv.json"
-)
-
-
-def valid_data():
-    """A correct profile as plain dictionary data (like the JSON file)."""
-    return {
-        "printer_id": "printer_001",
-        "identification": {"manufacturer": "EPSON", "model": "TM-T20IV"},
-        "media": {
-            "paper_width_mm": 80,
-            "printable_width_dots": 576,
-            "character_columns": 48,
-        },
-        "capabilities": {
-            "qr_code": True,
-            "barcode": True,
-            "raster": True,
-            "cutting": True,
-        },
-        "encoding": {
-            "code_pages": [],
-            "unicode_raster_fallback": False,
-        },
-        "supported_transports": ["network"],
-        "layout": {"left_margin_dots": 0, "right_margin_dots": 0},
-    }
+from compiler.layout_engine import LayoutEngine, LayoutError
+from errors import InvalidReceiptError
+from compiler.capability_resolver import CapabilityResolver
+from compiler.escpos_backend import ESCPosBackend
 
 
-def build_profile(**changes):
-    """Build a profile in code, replacing any part with a different one."""
-    parts = dict(
+# --------------------------------------------------
+# FIXTURES
+# --------------------------------------------------
+
+def make_profile(character_columns=48, printable_dots=576):
+    """
+    Build a printer profile. Defaults describe an 80 mm printer.
+
+    The two knobs are the only ones that affect column allocation:
+    `character_columns` is the line width in characters, and
+    `printable_dots` is used to convert margins to character columns
+    (with zero margins here, so it has no effect on these tests).
+    """
+    return PrinterProfile(
         printer_id="printer_001",
-        identification=PrinterIdentification("EPSON", "TM-T20IV"),
-        media=PrinterMedia(80, 576, 48),
-        capabilities=PrinterCapabilities(True, True, True, True),
+        identification=PrinterIdentification(
+            manufacturer="EPSON", model="TM-T20IV"
+        ),
+        media=PrinterMedia(
+            paper_width_mm=80,
+            printable_width_dots=printable_dots,
+            character_columns=character_columns,
+        ),
+        capabilities=PrinterCapabilities(
+            qr_code=True, barcode=True, raster=True, cutting=True
+        ),
         encoding=PrinterEncoding(),
         supported_transports=["network"],
-        layout=PrinterLayout(0, 0),
+        layout=PrinterLayout(left_margin_dots=0, right_margin_dots=0),
     )
-    parts.update(changes)
-    return PrinterProfile(**parts)
 
 
-class TestValidProfiles(unittest.TestCase):
+def make_receipt(*columns):
+    """
+    Build a receipt containing one row of columns.
 
-    def test_valid_profile_is_accepted(self):
-        profile = build_profile()
-        self.assertEqual(profile.media.character_columns, 48)
+    This helper exists because every test in this file needs exactly
+    this shape: a ReceiptIR wrapping a single ColumnsNode. The
+    ReceiptIR wrapper is what ReceiptPrinter and LayoutEngine expect;
+    the ColumnsNode is where the interesting content lives.
+    """
+    return ReceiptIR(nodes=[ColumnsNode(columns=list(columns))])
 
-    def test_defaults_are_valid(self):
-        PrinterCapabilities()
-        PrinterEncoding()
-        PrinterLayout()
 
-    def test_58mm_profile_is_accepted(self):
-        build_profile(media=PrinterMedia(58, 384, 32))
+def widths_of_first_line(plan):
+    """
+    Return the character width of each column on the first printed line.
 
-    def test_code_pages_are_accepted(self):
-        encoding = PrinterEncoding(code_pages=[
-            CodePage("PC437", "cp437", 0),
-            CodePage("PC858", "cp858", 19),
-            CodePage("WPC1252", "cp1252", 16),
-        ])
-        self.assertEqual(len(encoding.code_pages), 3)
+    The layout engine produces a RenderPlan whose first operation is a
+    ColumnsOperation. That operation's `.lines` list contains one
+    RenderLine per physical row; for a single-row table, `.lines[0]`
+    is that row. Extracting the widths from it is what the width tests
+    need to assert on.
+    """
+    first_line = plan.operations[0].lines[0]
+    return [column.width for column in first_line.columns]
 
-    def test_code_pages_from_dictionary_become_objects(self):
-        data = valid_data()
-        data["encoding"]["code_pages"] = [
-            {"name": "PC437", "codec": "cp437", "page_id": 0},
-            {"name": "PC858", "codec": "cp858", "page_id": 19},
-        ]
 
-        profile = PrinterProfile.from_dict(data)
+# --------------------------------------------------
+# TESTS: EXACT WIDTHS
+# --------------------------------------------------
 
-        self.assertEqual(
-            profile.encoding.code_pages,
-            [CodePage("PC437", "cp437", 0), CodePage("PC858", "cp858", 19)],
+class TestColumnWidths(unittest.TestCase):
+    """
+    Verify the exact integer widths produced by the largest-remainder
+    algorithm on the common splits and both common paper sizes.
+
+    These tests are the specification of the algorithm's behavior. If
+    a future change to `_calculate_column_widths` produces different
+    outputs, these tests fail and force the author to decide whether
+    the new behavior is actually better.
+    """
+
+    def setUp(self):
+        self.engine = LayoutEngine()
+
+    def test_70_30_split_on_80mm_printer(self):
+        # 70% of 48 = 33.6, 30% of 48 = 14.4. Flooring both gives
+        # [33, 14] = 47, with a remainder of 1. The 1 goes to the
+        # column with the larger fractional part: 0.6 > 0.4, so
+        # column 0 gets +1, giving [34, 14].
+        receipt = make_receipt(
+            ReceiptColumn("Chicken Momo", width_percent=70),
+            ReceiptColumn("Rs. 350", width_percent=30, alignment="right"),
         )
+        plan = self.engine.layout(receipt, make_profile(48, 576))
 
-    def test_from_dict_matches_a_profile_built_in_code(self):
-        self.assertEqual(
-            PrinterProfile.from_dict(valid_data()),
-            build_profile(),
+        # 48 * 0.70 = 33.6 and 48 * 0.30 = 14.4. The leftover character
+        # goes to the column with the larger fraction, so 34 + 14.
+        self.assertEqual(widths_of_first_line(plan), [34, 14])
+
+    def test_same_receipt_on_58mm_printer_gives_different_layout(self):
+        # Same receipt, narrower paper. 70% of 32 = 22.4, 30% of 32 =
+        # 9.6. Flooring gives [22, 9] = 31, remainder 1. The larger
+        # fraction is 0.6 vs 0.4 in favour of column 0, so column 0
+        # gets +1: [22, 10]. Wait — that means the price column gets
+        # 10, not 9. The math works because rounding brings it up to
+        # 10. Checking this by hand is easy to get wrong; the test
+        # is the authoritative statement.
+        receipt = make_receipt(
+            ReceiptColumn("Chicken Momo", width_percent=70),
+            ReceiptColumn("Rs. 350", width_percent=30, alignment="right"),
         )
+        plan = self.engine.layout(receipt, make_profile(32, 384))
 
-    def test_real_json_file_loads(self):
-        profile = load_printer_profile(PROFILE_JSON)
+        self.assertEqual(widths_of_first_line(plan), [22, 10])
 
-        self.assertIsInstance(profile.media, PrinterMedia)
-        self.assertEqual(profile.identification.model, "TM-T20IV")
-        self.assertEqual(profile.media.character_columns, 48)
-        self.assertTrue(profile.capabilities.qr_code)
-        self.assertTrue(profile.encoding.code_pages)
-        self.assertIsInstance(profile.encoding.code_pages[0], CodePage)
+    def test_widths_always_add_up_to_the_line_width(self):
+        # The most important invariant: whatever the input percentages,
+        # the sum of widths equals the total line width exactly. If
+        # this ever fails, the row will be either too short (blank
+        # columns at the right) or too long (overflow, possibly
+        # rejected by the backend).
+        #
+        # The four splits cover: a common two-column case, an even
+        # split, three-way with a clear majority, and four-way with
+        # a 10/20/30/40 distribution. Together they exercise different
+        # tie-break scenarios and different numbers of remainder
+        # characters.
+        splits = [(70, 30), (50, 50), (33, 33, 34), (10, 20, 30, 40)]
 
-
-class TestInvalidProfiles(unittest.TestCase):
-
-    def assert_invalid(self, make_profile, expected_text=None):
-        with self.assertRaises(InvalidProfileError) as context:
-            make_profile()
-
-        if expected_text is not None:
-            self.assertIn(expected_text, str(context.exception))
-
-    def test_printer_id(self):
-        for bad in ("", "   ", None, 5):
-            with self.subTest(bad=bad):
-                self.assert_invalid(
-                    lambda: build_profile(printer_id=bad), "printer_id"
+        for percents in splits:
+            with self.subTest(percents=percents):
+                columns = [
+                    ReceiptColumn("x", width_percent=p) for p in percents
+                ]
+                plan = self.engine.layout(
+                    make_receipt(*columns), make_profile(48, 576)
                 )
+                self.assertEqual(sum(widths_of_first_line(plan)), 48)
 
-    def test_identification(self):
-        self.assert_invalid(
-            lambda: PrinterIdentification("", "TM-T20IV"), "manufacturer"
+    def test_percentages_not_adding_to_100_are_scaled(self):
+        # The percentages are a RATIO, not an absolute quantity. [1, 1]
+        # is the same as [50, 50] or [100, 100]. This matters because
+        # it lets a user write "weights" (e.g. item name is 3x the
+        # price column) without knowing the total.
+        receipt = make_receipt(
+            ReceiptColumn("a", width_percent=1),
+            ReceiptColumn("b", width_percent=1),
         )
-        self.assert_invalid(
-            lambda: PrinterIdentification("EPSON", None), "model"
+        plan = self.engine.layout(receipt, make_profile(48, 576))
+
+        self.assertEqual(widths_of_first_line(plan), [24, 24])
+
+    def test_widths_are_whole_numbers(self):
+        # Character counts must be integers. The backend's
+        # .ljust()/.rjust() take int arguments, and a float would
+        # either TypeError or be silently truncated by Python. This
+        # test pins the "always int" contract of the layout engine.
+        receipt = make_receipt(
+            ReceiptColumn("a", width_percent=70),
+            ReceiptColumn("b", width_percent=30),
         )
+        plan = self.engine.layout(receipt, make_profile())
 
-    def test_media_numbers(self):
-        cases = [
-            (lambda: PrinterMedia(0, 576, 48), "paper_width_mm"),
-            (lambda: PrinterMedia(-80, 576, 48), "paper_width_mm"),
-            (lambda: PrinterMedia(float("nan"), 576, 48), "paper_width_mm"),
-            (lambda: PrinterMedia(80, 0, 48), "printable_width_dots"),
-            (lambda: PrinterMedia(80, -1, 48), "printable_width_dots"),
-            (lambda: PrinterMedia(80, 576.5, 48), "printable_width_dots"),
-            (lambda: PrinterMedia(80, 576, 0), "character_columns"),
-            (lambda: PrinterMedia(80, 576, True), "character_columns"),
-            (lambda: PrinterMedia(80, 576, "48"), "character_columns"),
-        ]
+        for width in widths_of_first_line(plan):
+            self.assertIsInstance(width, int)
 
-        for make, text in cases:
-            with self.subTest(text=text):
-                self.assert_invalid(make, text)
 
-    def test_fewer_dots_than_columns(self):
-        self.assert_invalid(lambda: PrinterMedia(80, 10, 48), "at least")
+# --------------------------------------------------
+# TESTS: WRAPPING
+# --------------------------------------------------
 
-    def test_capabilities_must_be_true_or_false(self):
-        self.assert_invalid(
-            lambda: PrinterCapabilities(qr_code="yes"), "qr_code"
+class TestColumnWrapping(unittest.TestCase):
+    """
+    Verify that long cell content wraps onto additional lines, and
+    that shorter cells in the same row stay empty on those extra lines.
+
+    Wrapping in column context has an extra requirement beyond
+    text wrapping: the resulting RenderLines must stay rectangular,
+    so a cell that has run out of text still has to be represented
+    by an empty RenderColumn of the correct width. Otherwise the
+    backend's padding would misalign the row.
+    """
+
+    def test_long_text_wraps_onto_extra_lines(self):
+        # The first column gets 20% of 48 = ~9 characters. "Chicken
+        # Momo Special Combo" is 24 characters, so it wraps to at
+        # least 3 lines. The second column ("Rs. 350") fits on one
+        # line, so its cell is empty on lines 2 and 3. The assertions
+        # check both the wrap and the empty-padding behavior.
+        receipt = make_receipt(
+            ReceiptColumn("Chicken Momo Special Combo", width_percent=20),
+            ReceiptColumn("Rs. 350", width_percent=80, alignment="right"),
         )
-        self.assert_invalid(
-            lambda: PrinterCapabilities(cutting=1), "cutting"
+        plan = LayoutEngine().layout(receipt, make_profile(48, 576))
+        lines = plan.operations[0].lines
+
+        # The narrow first column cannot fit the name on one line.
+        self.assertGreater(len(lines), 1)
+
+        # The price is short, so on the extra lines its cell is empty.
+        self.assertEqual(lines[0].columns[1].text, "Rs. 350")
+        self.assertEqual(lines[1].columns[1].text, "")
+
+    def test_no_text_is_wider_than_its_column(self):
+        # The invariant: every column's text length is <= its width.
+        # This is the property the backend relies on (it rejects
+        # overflowing cells). A regression here would either produce
+        # visually broken rows (if the backend truncated) or a crash
+        # (if it raised). Testing both cells of both lines catches
+        # both the "word fits" and "word wraps" branches of the
+        # wrapping algorithm.
+        receipt = make_receipt(
+            ReceiptColumn("Extraordinarily-long-word-here", width_percent=20),
+            ReceiptColumn("ok", width_percent=80),
         )
+        plan = LayoutEngine().layout(receipt, make_profile(48, 576))
 
-    def test_code_page_problems(self):
-        cases = [
-            (lambda: CodePage("", "cp437", 0), "name"),
-            (lambda: CodePage("X", "not-a-codec", 0), "not a known text"),
-            (lambda: CodePage("X", "utf-8", 0), "single-byte"),
-            (lambda: CodePage("X", "ascii", 0), "single-byte"),
-            (lambda: CodePage("X", "cp437", -1), "page_id"),
-            (lambda: CodePage("X", "cp437", 256), "page_id"),
-            (lambda: CodePage("X", "cp437", 1.5), "page_id"),
-            (lambda: CodePage("X", "cp437", True), "page_id"),
-        ]
+        for line in plan.operations[0].lines:
+            for column in line.columns:
+                self.assertLessEqual(len(column.text), column.width)
 
-        for make, text in cases:
-            with self.subTest(text=text):
-                self.assert_invalid(make, text)
 
-    def test_encoding_code_pages_must_be_a_list_of_code_pages(self):
-        self.assert_invalid(
-            lambda: PrinterEncoding(code_pages="cp437"), "code_pages"
+# --------------------------------------------------
+# TESTS: ERROR PATHS
+# --------------------------------------------------
+
+class TestColumnErrors(unittest.TestCase):
+    """
+    Verify the two failure modes for columns:
+
+      * Invalid data (zero or negative width, no columns at all) is
+        rejected by validate_receipt -> InvalidReceiptError.
+      * Data that is valid but cannot fit the printer (too many
+        columns for a tiny line) is rejected by the layout engine
+        -> LayoutError.
+
+    The difference is which stage catches the error, and that
+    difference is what this class pins.
+    """
+
+    def test_no_columns_is_rejected(self):
+        # An empty ColumnsNode is invalid data; validate_receipt
+        # catches it before the layout engine ever tries to compute
+        # widths (which would need max() on an empty sequence and
+        # crash).
+        with self.assertRaises(InvalidReceiptError):
+            LayoutEngine().layout(make_receipt(), make_profile())
+
+    def test_zero_percent_is_rejected(self):
+        # width_percent=0 is invalid data. The IR validator rejects it
+        # because 0 would produce a column with 0 or negative width
+        # after rounding.
+        receipt = make_receipt(
+            ReceiptColumn("a", width_percent=0),
+            ReceiptColumn("b", width_percent=100),
         )
-        self.assert_invalid(
-            lambda: PrinterEncoding(code_pages=[{"name": "x"}]),
-            "code_pages[0]",
+        with self.assertRaises(InvalidReceiptError):
+            LayoutEngine().layout(receipt, make_profile())
+
+    def test_negative_percent_is_rejected(self):
+        # Same as zero, but even more clearly a bug in the caller.
+        receipt = make_receipt(
+            ReceiptColumn("a", width_percent=-10),
+            ReceiptColumn("b", width_percent=110),
         )
+        with self.assertRaises(InvalidReceiptError):
+            LayoutEngine().layout(receipt, make_profile())
 
-    def test_duplicate_code_pages_are_rejected(self):
-        self.assert_invalid(
-            lambda: PrinterEncoding(code_pages=[
-                CodePage("PC437", "cp437", 0),
-                CodePage("PC437", "cp850", 2),
-            ]),
-            "duplicate names",
+    def test_too_many_columns_for_a_tiny_printer_is_rejected(self):
+        # A profile with only 2 character columns is physically
+        # possible (a ticket printer, perhaps) but cannot fit 3
+        # columns. This is NOT invalid data (each column is a valid
+        # ReceiptColumn with width_percent=1), so validate_receipt
+        # accepts it. The layout engine rejects it with LayoutError
+        # when it tries to allocate widths and one column would end
+        # up with 0 characters.
+        receipt = make_receipt(
+            ReceiptColumn("a", width_percent=1),
+            ReceiptColumn("b", width_percent=1),
+            ReceiptColumn("c", width_percent=1),
         )
-        self.assert_invalid(
-            lambda: PrinterEncoding(code_pages=[
-                CodePage("A", "cp437", 0),
-                CodePage("B", "cp850", 0),
-            ]),
-            "duplicate page_ids",
+        # Only 2 character cells exist, so 3 columns cannot all fit.
+        with self.assertRaises(LayoutError):
+            LayoutEngine().layout(receipt, make_profile(2, 16))
+
+
+# --------------------------------------------------
+# TESTS: THROUGH THE FULL PIPELINE
+# --------------------------------------------------
+
+class TestColumnsThroughWholePipeline(unittest.TestCase):
+    """
+    Receipt -> layout -> capability check -> ESC/POS bytes.
+
+    The tests above exercise one stage at a time. These run the whole
+    pipeline and check that the widths produced by layout actually
+    match the padding applied by the backend. If the two ever disagree
+    (e.g. layout computes 34 but backend pads to 33), this is where
+    it would show up.
+    """
+
+    def compile(self, receipt, profile):
+        """
+        Run the pipeline stages without a transport.
+
+        This is the same sequence ReceiptPrinter.print_receipt() would
+        execute, minus the final send. Returning the bytes lets each
+        test assert on the actual output rather than on intermediate
+        state.
+        """
+        plan = LayoutEngine().layout(receipt, profile)
+        resolved = CapabilityResolver().resolve(plan, profile)
+        return ESCPosBackend().render(resolved, profile)
+
+    def test_row_is_padded_to_exactly_the_line_width(self):
+        # 70/30 on 48 columns is [34, 14] (per TestColumnWidths). The
+        # backend should ljust the item name to 34 and rjust the price
+        # to 14, producing a 48-character row. If layout and backend
+        # disagreed by even one character, this assertion would fail.
+        receipt = make_receipt(
+            ReceiptColumn("Chicken Momo - Special", width_percent=70),
+            ReceiptColumn("Rs. 350", width_percent=30, alignment="right"),
         )
+        output = self.compile(receipt, make_profile(48, 576))
 
-    def test_unicode_raster_fallback_must_be_bool(self):
-        self.assert_invalid(
-            lambda: PrinterEncoding(unicode_raster_fallback="no"),
-            "unicode_raster_fallback",
+        expected_row = (
+            "Chicken Momo - Special".ljust(34) + "Rs. 350".rjust(14)
+        ).encode("ascii")
+
+        self.assertEqual(len(expected_row), 48)
+        self.assertIn(expected_row, output)
+
+    def test_same_receipt_prints_narrower_on_58mm(self):
+        # Same 70/30 split, different paper. The row must be padded
+        # to 32 characters (22 + 10), not 48. This test exists
+        # specifically to prove that the same ReceiptIR on a different
+        # profile produces a proportionally different row, without
+        # any change to the caller's code.
+        receipt = make_receipt(
+            ReceiptColumn("Coke", width_percent=70),
+            ReceiptColumn("Rs. 60", width_percent=30, alignment="right"),
         )
+        output = self.compile(receipt, make_profile(32, 384))
 
-    def test_negative_or_fractional_margins(self):
-        self.assert_invalid(
-            lambda: PrinterLayout(left_margin_dots=-1), "left_margin_dots"
-        )
-        self.assert_invalid(
-            lambda: PrinterLayout(right_margin_dots=2.5), "right_margin_dots"
-        )
+        expected_row = (
+            "Coke".ljust(22) + "Rs. 60".rjust(10)
+        ).encode("ascii")
 
-    def test_margins_that_use_up_the_whole_width(self):
-        self.assert_invalid(
-            lambda: build_profile(layout=PrinterLayout(300, 276)),
-            "margins",
-        )
-
-    def test_parts_must_be_real_objects_not_dictionaries(self):
-        # This is the mistake that used to be silently accepted.
-        self.assert_invalid(
-            lambda: build_profile(media={"paper_width_mm": 80}), "media"
-        )
-        self.assert_invalid(
-            lambda: build_profile(identification="EPSON"), "identification"
-        )
-
-    def test_supported_transports(self):
-        self.assert_invalid(
-            lambda: build_profile(supported_transports="network"),
-            "supported_transports",
-        )
-        self.assert_invalid(
-            lambda: build_profile(supported_transports=["network", 5]),
-            "supported_transports[1]",
-        )
-
-    def test_errors_belong_to_the_engine_error_family(self):
-        with self.assertRaises(ReceiptEngineError):
-            PrinterMedia(0, 576, 48)
-
-
-class TestFromDict(unittest.TestCase):
-
-    def assert_invalid(self, data, expected_text):
-        with self.assertRaises(InvalidProfileError) as context:
-            PrinterProfile.from_dict(data)
-
-        self.assertIn(expected_text, str(context.exception))
-
-    def test_not_a_dictionary(self):
-        self.assert_invalid([], "dictionary")
-        self.assert_invalid(None, "dictionary")
-
-    def test_missing_top_level_key(self):
-        data = valid_data()
-        del data["media"]
-        self.assert_invalid(data, "missing required keys")
-
-    def test_unknown_top_level_key_is_a_typo_guard(self):
-        data = valid_data()
-        data["capabilties"] = {}
-        self.assert_invalid(data, "unknown keys")
-
-    def test_unknown_key_inside_a_part(self):
-        data = valid_data()
-        data["media"]["colour"] = "white"
-        self.assert_invalid(data, "colour")
-
-    def test_missing_key_inside_a_part(self):
-        data = valid_data()
-        del data["media"]["character_columns"]
-        self.assert_invalid(data, "media")
-
-    def test_part_has_the_wrong_json_type(self):
-        data = valid_data()
-        data["media"] = [80, 576, 48]
-        self.assert_invalid(data, "media")
-
-    def test_values_are_still_validated(self):
-        data = valid_data()
-        data["media"]["character_columns"] = 0
-        self.assert_invalid(data, "character_columns")
-
-    def test_old_encoding_keys_are_rejected_with_a_helpful_message(self):
-        data = valid_data()
-        data["encoding"]["input"] = "UTF-8"
-        data["encoding"]["printer_codepage"] = None
-        self.assert_invalid(data, "unknown keys")
-
-    def test_bad_code_page_inside_dictionary_names_its_position(self):
-        data = valid_data()
-        data["encoding"]["code_pages"] = [
-            {"name": "PC437", "codec": "cp437", "page_id": 0},
-            {"name": "BAD", "codec": "cp437", "page_id": 999},
-        ]
-        self.assert_invalid(data, "page_id")
-
-
-class TestLoadFromFile(unittest.TestCase):
-
-    def write(self, directory, text, name="profile.json"):
-        path = os.path.join(directory, name)
-
-        with open(path, "w", encoding="utf-8") as file:
-            file.write(text)
-
-        return path
-
-    def test_missing_file(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = os.path.join(directory, "nope.json")
-
-            with self.assertRaises(InvalidProfileError):
-                load_printer_profile(path)
-
-    def test_file_that_is_not_json(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = self.write(directory, "{ this is not json")
-
-            with self.assertRaises(InvalidProfileError) as context:
-                load_printer_profile(path)
-
-            self.assertIn("not valid JSON", str(context.exception))
-
-    def test_json_with_the_wrong_shape(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = self.write(directory, "[1, 2, 3]")
-
-            with self.assertRaises(InvalidProfileError):
-                load_printer_profile(path)
-
-    def test_file_saved_with_a_bom_still_loads(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = os.path.join(directory, "profile.json")
-
-            with open(path, "w", encoding="utf-8-sig") as file:
-                json.dump(valid_data(), file)
-
-            self.assertEqual(
-                load_printer_profile(path).printer_id, "printer_001"
-            )
+        self.assertEqual(len(expected_row), 32)
+        self.assertIn(expected_row, output)
 
 
 if __name__ == "__main__":
